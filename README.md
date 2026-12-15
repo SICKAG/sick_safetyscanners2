@@ -179,6 +179,7 @@ Returns the status overview of the sensor.
 | intrusion_data        | Boolean | true         |                     | If the intrusion data should be published                                                                                                                                                                                                  |
 | application_io_data   | Boolean | true         |                     | If the application IO data should be published                                                                                                                                                                                             |
 | use_persistent_config | Boolean | false        |                     | If this flag is set, the configured angles from the sensor are loaded and used and the ROS parameters *angle_start* and *angle_end* are disregarded                                                                                        |
+| data_timeout          | Double  | 0.0          |                     | If no data arrives for this time in seconds, the driver reports an error in the diagnostics and connects to the sensor again. The sensor may also be off at startup. 0.0 switches this off.                                                |
 
 ## Creators
 
