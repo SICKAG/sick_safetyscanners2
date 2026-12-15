@@ -114,8 +114,10 @@ rcl_interfaces::msg::SetParametersResult SickSafetyscanners::parametersCallback(
     }
   }
 
-  if (update_sensor_config) {
+  // Without a device the settings are sent with the next reconnect
+  if (update_sensor_config && m_device) {
     m_device->changeSensorSettings(m_config.m_communications_settings);
+    m_last_data_time = std::chrono::steady_clock::now();
   }
 
   m_config.setupMsgCreator();
@@ -123,18 +125,23 @@ rcl_interfaces::msg::SetParametersResult SickSafetyscanners::parametersCallback(
   return result;
 }
 
-void SickSafetyscanners::setupCommunication(
-    std::function<void(const sick::datastructure::Data &)> callback) {
-  // Create a sensor instance
+std::unique_ptr<sick::AsyncSickSafetyScanner>
+SickSafetyscanners::createDevice() {
   if (m_config.m_communications_settings.host_ip.is_multicast()) {
-    m_device = std::make_unique<sick::AsyncSickSafetyScanner>(
+    return std::make_unique<sick::AsyncSickSafetyScanner>(
         m_config.m_sensor_ip, m_config.m_tcp_port,
-        m_config.m_communications_settings, m_config.m_interface_ip, callback);
-  } else {
-    m_device = std::make_unique<sick::AsyncSickSafetyScanner>(
-        m_config.m_sensor_ip, m_config.m_tcp_port,
-        m_config.m_communications_settings, callback);
+        m_config.m_communications_settings, m_config.m_interface_ip,
+        m_data_callback);
   }
+  return std::make_unique<sick::AsyncSickSafetyScanner>(
+      m_config.m_sensor_ip, m_config.m_tcp_port,
+      m_config.m_communications_settings, m_data_callback);
+}
+
+void SickSafetyscanners::connectDevice() {
+  // Release the old device first, a fixed UDP port cannot be bound twice
+  m_device.reset();
+  m_device = createDevice();
 
   RCLCPP_INFO(getLogger(), "Communication to Sensor set up");
 
@@ -150,8 +157,67 @@ void SickSafetyscanners::setupCommunication(
   m_config.setupMsgCreator();
 }
 
+void SickSafetyscanners::startDevice() {
+  m_device->run();
+  m_device->changeSensorSettings(m_config.m_communications_settings);
+}
+
+void SickSafetyscanners::handleConnectionError(const std::exception &e) {
+  if (m_config.m_data_timeout <= 0.0) {
+    throw;
+  }
+  m_device.reset();
+  RCLCPP_WARN(getLogger(), "Connecting to sensor failed, retrying: %s",
+              e.what());
+}
+
+void SickSafetyscanners::setupCommunication(
+    std::function<void(const sick::datastructure::Data &)> callback) {
+  m_data_callback = [this, callback](const sick::datastructure::Data &data) {
+    m_last_data_time = std::chrono::steady_clock::now();
+    callback(data);
+  };
+
+  try {
+    connectDevice();
+  } catch (const std::exception &e) {
+    handleConnectionError(e);
+  }
+}
+
+double SickSafetyscanners::secondsWithoutData() const {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                       m_last_data_time.load())
+      .count();
+}
+
+bool SickSafetyscanners::dataTimedOut() const {
+  return m_config.m_data_timeout > 0.0 &&
+         m_config.m_communications_settings.enabled &&
+         secondsWithoutData() > m_config.m_data_timeout;
+}
+
+void SickSafetyscanners::checkDataTimeout() {
+  if (!dataTimedOut()) {
+    return;
+  }
+
+  RCLCPP_WARN(getLogger(), "No data from sensor for %.1f s, connecting",
+              secondsWithoutData());
+  try {
+    connectDevice();
+    startDevice();
+    RCLCPP_INFO(getLogger(), "Connected to sensor");
+  } catch (const std::exception &e) {
+    handleConnectionError(e);
+  }
+}
+
 void SickSafetyscanners::stopCommunication() {
-  m_device->stop();
+  m_data_timeout_timer.reset();
+  if (m_device) {
+    m_device->stop();
+  }
   m_diagnosed_laser_scan_publisher.reset();
   m_diagnostic_updater.reset();
 }
@@ -160,6 +226,13 @@ std::string boolToString(bool b) { return b ? "true" : "false"; }
 
 void SickSafetyscanners::sensorDiagnostics(
     diagnostic_updater::DiagnosticStatusWrapper &diagnostic_status) {
+  diagnostic_status.addf("Seconds without data", "%.1f", secondsWithoutData());
+  if (dataTimedOut()) {
+    diagnostic_status.summary(diagnostic_msgs::msg::DiagnosticStatus::ERROR,
+                              "No data from sensor");
+    return;
+  }
+
   const sick_safetyscanners2_interfaces::msg::DataHeader &header =
       m_last_raw_msg.header;
   if (header.timestamp_time == 0 && header.timestamp_date == 0) {
@@ -243,7 +316,20 @@ bool SickSafetyscanners::getFieldData(
   (void)request;
 
   std::vector<sick::datastructure::FieldData> fields;
-  m_device->requestFieldData(fields);
+  datastructure::DeviceName device_name;
+  std::vector<sick::datastructure::MonitoringCaseData> monitoring_cases;
+  if (!m_device) {
+    RCLCPP_ERROR(getLogger(), "No field data: sensor not connected");
+    return false;
+  }
+  try {
+    m_device->requestFieldData(fields);
+    m_device->requestDeviceName(device_name);
+    m_device->requestMonitoringCases(monitoring_cases);
+  } catch (const std::exception &e) {
+    RCLCPP_ERROR(getLogger(), "No field data: %s", e.what());
+    return false;
+  }
 
   for (size_t i = 0; i < fields.size(); i++) {
     sick::datastructure::FieldData field = fields.at(i);
@@ -262,12 +348,7 @@ bool SickSafetyscanners::getFieldData(
     response->fields.push_back(field_msg);
   }
 
-  datastructure::DeviceName device_name;
-  m_device->requestDeviceName(device_name);
   response->device_name = device_name.getDeviceName();
-
-  std::vector<sick::datastructure::MonitoringCaseData> monitoring_cases;
-  m_device->requestMonitoringCases(monitoring_cases);
 
   for (const auto &monitoring_case : monitoring_cases) {
     sick_safetyscanners2_interfaces::msg::MonitoringCase monitoring_case_msg;
@@ -296,7 +377,16 @@ bool SickSafetyscanners::getStatusOverview(
   (void)request;
 
   sick::datastructure::StatusOverview d;
-  m_device->requestStatusOverview(d);
+  if (!m_device) {
+    RCLCPP_ERROR(getLogger(), "No status overview: sensor not connected");
+    return false;
+  }
+  try {
+    m_device->requestStatusOverview(d);
+  } catch (const std::exception &e) {
+    RCLCPP_ERROR(getLogger(), "No status overview: %s", e.what());
+    return false;
+  }
 
   response->version_c_version = d.getVersionCVersion();
   response->version_major_version_number = d.getVersionMajorVersionNumber();

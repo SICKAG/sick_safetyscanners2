@@ -46,6 +46,10 @@
 
 #include <rclcpp/rclcpp.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
 #include <string>
 
 namespace sick {
@@ -80,6 +84,7 @@ public:
     double m_timestamp_min_acceptable = -1.0;
     double m_timestamp_max_acceptable = 1.0;
     double m_min_intensities = 0.0; /*!< min intensities for laser points */
+    double m_data_timeout = 0.0; /*!< reconnect after [s], 0: off */
     bool m_use_sick_angles;
     float m_angle_offset = -90.0;
     bool m_use_pers_conf = false;
@@ -130,6 +135,7 @@ public:
     node.template declare_parameter<double>("frequency_tolerance", 0.1);
     node.template declare_parameter<double>("timestamp_min_acceptable", -1);
     node.template declare_parameter<double>("timestamp_max_acceptable", 1);
+    node.template declare_parameter<double>("data_timeout", 0.0);
   }
 
   /**
@@ -268,6 +274,10 @@ public:
                                         m_config.m_timestamp_max_acceptable);
     RCLCPP_INFO(getLogger(), "timestamp_max_acceptable: %f",
                 m_config.m_timestamp_max_acceptable);
+
+    node.template get_parameter<double>("data_timeout",
+                                        m_config.m_data_timeout);
+    RCLCPP_INFO(getLogger(), "data_timeout: %f", m_config.m_data_timeout);
   }
 
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr
@@ -280,7 +290,34 @@ public:
   std::shared_ptr<DiagnosedLaserScanPublisher> m_diagnosed_laser_scan_publisher;
 
   // Device and Communication
+  std::function<void(const sick::datastructure::Data &)> m_data_callback;
+
+  // Data timeout: the sensor only sends data after it received the settings, so
+  // the driver has to reconnect after a power cycle of the sensor
+  rclcpp::TimerBase::SharedPtr m_data_timeout_timer;
+  // Written by the receive thread of the device
+  std::atomic<std::chrono::steady_clock::time_point> m_last_data_time;
+  // nullptr while the connection is lost
   std::unique_ptr<sick::AsyncSickSafetyScanner> m_device;
+
+  // These methods throw a std::exception if the sensor is not reachable
+  std::unique_ptr<sick::AsyncSickSafetyScanner> createDevice();
+  void connectDevice();
+  void startDevice();
+
+  /**
+   * Release the device, so that the data timeout connects again. Without a data
+   * timeout the current exception is rethrown. Only call it in a catch block.
+   */
+  void handleConnectionError(const std::exception &e);
+
+  double secondsWithoutData() const;
+  bool dataTimedOut() const;
+
+  /**
+   * Reconnect to the sensor if no data arrived within the data timeout
+   */
+  void checkDataTimeout();
 
   /**
    * Setup the device communication
@@ -317,8 +354,20 @@ public:
 
     // Start async receiving and processing of sensor data
     RCLCPP_INFO(getLogger(), "Run");
-    m_device->run();
-    m_device->changeSensorSettings(m_config.m_communications_settings);
+    m_last_data_time = std::chrono::steady_clock::now();
+    if (m_device) {
+      try {
+        startDevice();
+      } catch (const std::exception &e) {
+        handleConnectionError(e);
+      }
+    }
+
+    if (m_config.m_data_timeout > 0.0) {
+      m_data_timeout_timer = node->create_wall_timer(
+          std::chrono::duration<double>(m_config.m_data_timeout),
+          [this] { checkDataTimeout(); });
+    }
   }
 
   /**
